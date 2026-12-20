@@ -1,0 +1,9 @@
+{
+  "name": "domainpilot-voice",
+  "private": true,
+  "type": "module",
+  "description": "Local, CPU-first streaming audio recognition and synthesis adapter",
+  "dependencies": {
+    "sherpa-onnx-node": "2.0.4"
+  }
+}

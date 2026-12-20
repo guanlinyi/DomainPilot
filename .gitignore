@@ -1,0 +1,14 @@
+node_modules/
+runtime/
+toolchain/
+flow-v2/voice/models/
+flow-v2/voice/.npm-cache/
+flow-v2/voice/experiments/
+flow-v2/workspaces/
+flow-v2/test-workspaces/
+flow-v2/editor-sessions/
+.model-config.local*
+.env*
+*.zip
+*.pem
+*.key

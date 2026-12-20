@@ -1,0 +1,10 @@
+{
+  "name": "domainpilot-session",
+  "displayName": "DomainPilot 工作区写入",
+  "version": "1.0.0",
+  "publisher": "domainpilot",
+  "engines": {"vscode": "^1.85.0"},
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.cjs",
+  "capabilities": {"untrustedWorkspaces": {"supported": true}}
+}

@@ -1,0 +1,38 @@
+# DomainPilot Flow V2 - Windows x64 离线部署依赖清单
+# 此项目以 Node.js 运行。本文件记录部署所需的组件及版本，完整 ZIP 已携带运行依赖。
+
+[运行环境]
+Windows 10/11 x64
+Node.js 24.14.0 Windows x64（ZIP 内 runtime/node.exe）
+Edge 或 Chrome 浏览器（本地工作台、AudioWorklet、麦克风权限）
+可写的工作区目录
+
+[语音识别与合成]
+sherpa-onnx-node==2.0.4
+sherpa-onnx-win-x64==2.0.4
+（Windows x64 CPU 原生运行库，位于 flow-v2/voice/node_modules）
+
+模型及辅助资源位于 flow-v2/voice/models：
+- sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16（INT8 中英实时识别草稿）
+- silero_vad.onnx（检测语音起止）
+- qwen3-asr（sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25，CPU 最终识别）
+- vits-melo-tts-zh_en（MeloTTS 中文/英文语音合成，CPU）
+- 上述模型对应词表、推理配置、文本规则及许可文件需保持完整。
+硬件：可用的麦克风和扬声器可支持语音输入与回复。
+
+[工程编译验证]
+Zig 0.14.1 Windows x86_64
+ZIP 内 toolchain/zig-x86_64-windows-0.14.1（保留 zig.exe 与标准库）
+
+[AI 模型后端 - 按需使用]
+公司内网 OpenAI 兼容 Chat Completions 流式 SSE API
+公司实际提供的 GLM-5.3 Flash 模型标识、API 基础地址及认证信息（目标电脑配置）
+如需真实项目生成、评价或一般工程问答，所选模型接口必须可达。
+
+[可选软件]
+VS Code（工程编辑及源码定位，DP_VSCODE_EXE 支持自定义程序路径）
+Codex CLI（公司已安装、配置并验证内网模型和认证时可选）
+
+[入口]
+flow-v2/启动工作流.cmd
+http://127.0.0.1:8791/
