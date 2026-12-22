@@ -35,6 +35,12 @@ async function directory(path){
   if(!(await lstat(path)).isDirectory())throw Error('工作区路径无效')
   return path
 }
+async function listDirectory(path){
+  try{
+    if(!(await lstat(path)).isDirectory())throw Error('工作区路径无效')
+    return await readdir(path)
+  }catch(e){if(e.code==='ENOENT')return [];throw e}
+}
 async function read(dir,name){
   const path=join(dir,name)
   const stat=await lstat(path)
@@ -77,12 +83,28 @@ export function workspace(testMode=false,chosen){
   const base=chosen||join(root,testMode?'test-workspaces':'workspaces')
   const sessions=new Map()
   let starting=false
-  async function finish(id,keepOpen=false){
+  function release(id){
     const session=sessions.get(id)
-    if(!session)return {closing:false,message:'没有活动编辑会话'}
+    if(!session)return
     clearTimeout(session.timer)
     sessions.delete(id)
-    return session.editor.finish(keepOpen)
+  }
+  async function finish(id,keepOpen=false){
+    const session=sessions.get(id)
+    if(!session)return {closing:false,message:'编辑会话已结束'}
+    session.finishing??=(async()=>{
+      await session.pending?.catch(()=>{})
+      return session.editor.finish(keepOpen)
+    })().finally(()=>release(id))
+    return session.finishing
+  }
+  async function edit(session,operation){
+    if(session.finishing)throw Error('VS Code 会话正在结束。')
+    if(session.pending)throw Error('编辑会话正在写入。')
+    const pending=operation()
+    session.pending=pending
+    try{return await pending}
+    finally{session.pending=null}
   }
   async function begin({text,docs,staged=false,returnMarker},signal){
     if(starting||sessions.size)throw Error('上一编辑会话尚未结束。')
@@ -97,13 +119,14 @@ export function workspace(testMode=false,chosen){
       const {openEditor}=await import('./editor.mjs')
       const editor=await openEditor(dir,signal,returnMarker)
       const timer=setTimeout(()=>finish(id).catch(()=>{}),600000)
-      const session={editor,timer,text,staged:staged===true,files:new Map(),drafts:new Map(),busy:false}
+      const session={editor,timer,text,staged:staged===true,files:new Map(),drafts:new Map(),pending:null,finishing:null}
       sessions.set(id,session)
+      editor.exited.then(()=>release(id))
       try{
         signal?.throwIfAborted()
         if(session.staged)return {id,directory:dir,activationRequested:editor.activationRequested,raisedWithoutFocus:editor.raisedWithoutFocus,activationMethod:editor.activationMethod}
         const body=documentText(text,docs)
-        await writeSession(session,dir,'requirements.md',body)
+        await edit(session,()=>writeSession(session,dir,'requirements.md',body))
         signal?.throwIfAborted()
         return {id,directory:dir,bytes:Buffer.byteLength(body),activationRequested:editor.activationRequested,raisedWithoutFocus:editor.raisedWithoutFocus,activationMethod:editor.activationMethod}
       }catch(e){await finish(id).catch(()=>{});throw e}
@@ -131,28 +154,25 @@ export function workspace(testMode=false,chosen){
     const session=sessions.get(id)
     if(!session?.staged)throw Error('分阶段编辑会话已失效，需重新运行。')
     if(!allowed.includes(file))throw Error('当前阶段不允许写入此文件。')
-    if(session.busy)throw Error('编辑会话正在写入。')
     return session
   }
   async function stage({id,file,docs=[],text}){
     const session=stagedSession(id,file,stages)
     if((text!==undefined&&text!==session.text)||!validDocs(docs))throw Error('分阶段文档输入格式不符')
     const body=documents(session.text,docs)[file]
-    session.busy=true
-    try{
+    return edit(session,async()=>{
       const content=await writeSession(session,join(base,id),file,body)
       return {file,bytes:Buffer.byteLength(content),content}
-    }finally{session.busy=false}
+    })
   }
   async function draft({id,file,content}){
     const session=stagedSession(id,file,draftNames)
     if(typeof content!=='string'||!content||session.files.has(file)||!content.startsWith(session.drafts.get(file)||''))throw Error('草稿正文与已显示内容不一致')
-    session.busy=true
-    try{
+    return edit(session,async()=>{
       await session.editor.draft(file,content)
       session.drafts.set(file,content)
       return {ok:true}
-    }finally{session.busy=false}
+    })
   }
   async function metadata(id){
     if(!valid(id))throw Error('版本号无效')
@@ -172,17 +192,16 @@ export function workspace(testMode=false,chosen){
     }
     return {...meta,directory:join(base,id),files,source:files['controller.js'],tests:JSON.parse(files['tests.json'])}
   }
-  async function save(input){
+  async function save(input,signal){
     const {meta,files}=materialize(input)
     if(meta.previous&&(await get(meta.previous)).project!==meta.project)throw Error('前一版本属于其他项目')
     const session=sessions.get(input.editorId)
     if(input.editorId&&!session)throw Error('VS Code 会话已失效，需重新运行。')
-    if(session?.busy)throw Error('编辑会话正在写入。')
     const id=session?input.editorId:randomUUID()
-    const dir=join(await directory(base),id)
-    if(!session)await mkdir(dir)
-    if(session)session.busy=true
-    try{
+    async function store(){
+      signal?.throwIfAborted()
+      const dir=join(await directory(base),id)
+      if(!session)await mkdir(dir)
       if(session?.staged&&stages.some(name=>!session.files.has(name)))throw Error('分阶段文档尚未全部保存。')
       if(session){
         for(const [name,body] of session.files){
@@ -192,27 +211,68 @@ export function workspace(testMode=false,chosen){
       }
       const hashes={}
       for(const name of allNames){
+        signal?.throwIfAborted()
         if(session){
           if(!session.files.has(name))await writeSession(session,dir,name,files[name])
         }else await write(dir,name,files[name])
         hashes[name]=hash(files[name])
       }
+      signal?.throwIfAborted()
       await write(dir,'manifest.json',json({...meta,id,createdAt:new Date().toISOString(),hashes}))
       return get(id)
-    }finally{
-      if(session)session.busy=false
     }
+    return session?edit(session,store):store()
   }
-  async function history(){
+  async function history({readOnly=false,signal}={}){
     const rows=[]
-    for(const id of await readdir(await directory(base))){
+    const entries=readOnly?await listDirectory(base):await readdir(await directory(base))
+    for(const id of entries){
+      signal?.throwIfAborted()
       if(!valid(id))continue
       try{
         const {project,previous,text,createdAt}=await metadata(id)
+        if(readOnly&&(!['reverse','headlight'].includes(project)||typeof createdAt!=='string'||!Number.isFinite(Date.parse(createdAt))))continue
         rows.push({id,project,previous,text,createdAt})
       }catch(e){if(e.code!=='ENOENT'&&!(e instanceof SyntaxError))throw e}
     }
     return rows.sort((a,b)=>b.createdAt.localeCompare(a.createdAt))
+  }
+  async function buildHistory(versionId,limit,signal){
+    if(versionId)await metadata(versionId)
+    try{
+      if(!(await lstat(base)).isDirectory())throw Error('工作区路径无效')
+    }catch(e){if(e.code==='ENOENT')return [];throw e}
+    const folder=join(base,'builds')
+    const candidates=[]
+    for(const build of await listDirectory(folder)){
+      signal?.throwIfAborted()
+      if(!valid(build))continue
+      const dir=join(folder,build)
+      try{
+        if(!(await lstat(dir)).isDirectory())continue
+        const stamp=await lstat(join(dir,'evidence.json'))
+        if(stamp.isFile()&&stamp.nlink===1)candidates.push({dir,build,time:stamp.mtimeMs})
+      }catch(e){if(e.code!=='ENOENT')throw e}
+    }
+    candidates.sort((a,b)=>b.time-a.time||a.build.localeCompare(b.build))
+    const rows=[],registered=new Map()
+    for(const {dir,build,time} of candidates){
+      signal?.throwIfAborted()
+      try{
+        const record=JSON.parse(await read(dir,'evidence.json'))
+        if(!valid(record?.id)||record.build!==build||
+          (versionId&&versionId!==record.id)||!['passed','failed','unavailable'].includes(record.status))continue
+        if(!registered.has(record.id))registered.set(record.id,await metadata(record.id))
+        const meta=registered.get(record.id)
+        if(!['reverse','headlight'].includes(meta.project)||
+          !cFiles.every(name=>typeof meta.hashes?.[name]==='string'&&record.hashes?.[name]===meta.hashes[name]))continue
+        const summarize=value=>typeof value==='string'?value.replaceAll(base,'[工作区]').replaceAll(compiler,'zig.exe').slice(0,1200):''
+        rows.push({id:record.id,build,project:meta.project,status:record.status,createdAt:new Date(time).toISOString(),
+          stdout:summarize(record.stdout),message:summarize(record.message),warnings:summarize(record.warnings)})
+        if(rows.length>=limit)break
+      }catch(e){if(e.code!=='ENOENT'&&!(e instanceof SyntaxError))throw e}
+    }
+    return rows
   }
   async function compile(id,signal){
     const snapshot=await get(id)
@@ -222,19 +282,29 @@ export function workspace(testMode=false,chosen){
     const cwd=join(await directory(join(base,'builds')),build)
     await mkdir(cwd)
     for(const name of cFiles)await write(cwd,name,files[name])
-    const args=['cc','-std=c99','-Wall','-Wextra','-Werror','-pedantic','-O1','lamp.c','test_lamp.c','-o','test_lamp.exe']
+    // The generated C runtime includes helpers that some valid controllers do not call.
+    const args=['cc','-std=c99','-Wall','-Wextra','-Werror','-Wno-error=unused-function','-pedantic','-O1','lamp.c','test_lamp.c','-o','test_lamp.exe']
     const out={id,build,status:'failed',command:'zig '+args.join(' ')+' && .\\test_lamp.exe',stdout:'',message:''}
     const env={SystemRoot:process.env.SystemRoot,TEMP:cwd,TMP:cwd,ZIG_GLOBAL_CACHE_DIR:await directory(join(base,'zig-cache')),ZIG_LOCAL_CACHE_DIR:join(cwd,'.cache')}
     const options={cwd,env,signal,windowsHide:true,maxBuffer:262144,timeout:180000}
+    let stage='Zig 编译'
     try{
-      await execute(compiler,args,options)
+      const {stderr}=await execute(compiler,args,options)
+      if(stderr.trim())out.warnings=stderr.trim().slice(0,2500)
+      stage='运行主机测试'
       const result=await execute(join(cwd,'test_lamp.exe'),[],{...options,timeout:8000})
       out.stdout=result.stdout.trim()
       if(out.stdout!==success)throw Error('测试输出不符')
       out.status='passed'
     }catch(e){
       if(e.code==='ENOENT'&&e.path===compiler)out.status='unavailable'
-      out.message=String(e.stderr||e.message).slice(0,2500)
+      const details=[]
+      if(typeof e.code==='number')details.push('退出码 '+e.code)
+      else if(e.code)details.push('错误码 '+e.code)
+      if(e.signal)details.push('信号 '+e.signal)
+      const reason=e.stderr?.trim()||e.stdout?.trim()||
+        (e.killed&&e.code==null&&!signal?.aborted?'进程超时或被终止。':e.message)
+      out.message=(stage+(details.length?'（'+details.join('，')+'）':'')+'失败：'+reason).slice(0,2500)
     }
     await write(cwd,'evidence.json',json({...out,hashes:snapshot.hashes}))
     return out
@@ -346,5 +416,5 @@ export function workspace(testMode=false,chosen){
     const {openRegisteredArtifact}=await import('./editor.mjs')
     return openRegisteredArtifact(target,line)
   }
-  return {get,save,history,compile,begin,draft,stage,finish,open,base,investigateCode,openDiagnosis,openProjectArtifact}
+  return {get,save,history,compile,buildHistory,begin,draft,stage,finish,open,base,investigateCode,openDiagnosis,openProjectArtifact}
 }

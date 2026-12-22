@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>DomainPilot · 工作流</title><link rel="stylesheet" href="/style.css"></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>DomainPilot · 工作流</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/codex-assets/xterm.css"></head>
 <body>
 <header><div class="brand"><svg viewBox="0 0 36 36" width="32" height="32"><path fill="#57e2c0" d="M3 4h16a14 14 0 0 1 0 28h-7l5-8h2a6 6 0 1 0 0-12H3z"/><path fill="#b3ffee" d="M3 16h14L7 32H3z"/></svg>DomainPilot</div>
 <div class="divider"></div>
@@ -34,8 +34,8 @@
 </main>
 <section id="terminal">
 <div id="resize" title="拖动调整终端高度"></div>
-<div class="bar"><button id="agent" class="tab active"><i data-i="terminal"></i>Agent 终端</button><button id="sessionList" class="plain" title="切换聊天会话"><span id="sessionName">新对话</span><i data-i="down"></i></button><button id="newSession" type="button" class="plain" data-i="plus" title="新建聊天"></button><button id="events" class="tab"><i data-i="list"></i>执行日志 <small id="count">0</small></button><div class="flex"></div><button id="mode" class="plain" title="切换执行模式"><em></em><span>离线规则</span><i data-i="down"></i></button><button id="expand" class="plain" data-i="expand" title="展开终端"></button><button id="collapse" class="plain" data-i="down" title="收起终端"></button></div>
-<div class="console" id="chat" aria-live="polite"></div><div class="console" id="logs" hidden></div>
+<div class="bar"><button id="agent" class="tab active"><i data-i="terminal"></i><span id="agentLabel">离线规则</span></button><button id="sessionList" class="plain" title="切换聊天会话"><span id="sessionName">新对话</span><i data-i="down"></i></button><button id="newSession" type="button" class="plain" data-i="plus" title="新建聊天"></button><button id="events" class="tab"><i data-i="list"></i>执行日志 <small id="count">0</small></button><div class="flex"></div><button id="mode" class="plain" title="切换执行模式"><em></em><span>离线规则</span><i data-i="down"></i></button><button id="expand" class="plain" data-i="expand" title="展开终端"></button><button id="collapse" class="plain" data-i="down" title="收起终端"></button></div>
+<div id="nativeTerminal"></div><div class="console" id="chat" aria-live="polite"></div><div class="console" id="logs" hidden></div>
 <div id="actions"></div>
 <form id="form"><span class="prompt">❯</span><textarea id="input" rows="1" aria-label="输入需求或指令" placeholder="描述需求、修改节点，或询问故障原因…"></textarea><meter id="voiceLevel" min="0" max="100" value="0" aria-label="麦克风输入音量" title="麦克风输入音量" hidden></meter><span id="voiceStatus" role="status" hidden></span><button id="voiceSendMode" type="button" aria-pressed="false" title="听写模式，点击切换自动发送">听写</button><a id="voiceSettings" href="/voice/test" target="_blank" rel="noopener" title="声音与推理设备设置">音色</a><button id="voiceSpeak" type="button" aria-pressed="false" title="开启或关闭 Agent 语音回复"><svg class="icon" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z M16 8a6 6 0 0 1 0 8 M19 5a10 10 0 0 1 0 14"/></svg></button><button id="voice" type="button" aria-pressed="false" title="开始或停止本地语音交流"><svg class="icon" viewBox="0 0 24 24"><path d="M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 11v1a7 7 0 0 0 14 0v-1 M12 19v3 M9 22h6"/></svg></button><button id="send" type="submit" title="发送指令"><i data-i="up"></i></button></form>
 </section>

@@ -67,7 +67,7 @@ async function checkedDirectory(path,label){
 
 function supported(name){return textTypes.has(extname(name).toLowerCase())||specialNames.has(name.toLowerCase())}
 
-async function readText(path,root){
+async function readText(path,root,includeEmpty=false){
   const before=await lstat(path)
   if(!before.isFile())return {skip:'links'}
   if(before.size>MAX_FILE_BYTES)return {skip:'tooLarge'}
@@ -89,7 +89,7 @@ async function readText(path,root){
     let content
     try{content=decoder.decode(bytes)}catch{return {skip:'nonText'}}
     if(content.includes('\0'))return {skip:'nonText'}
-    if(/^\s*$/.test(content))return {skip:'empty'}
+    if(!includeEmpty&&/^\s*$/.test(content))return {skip:'empty'}
     return {content,size:bytes.length,sha256:hash(bytes)}
   }finally{await file.close()}
 }
@@ -103,7 +103,7 @@ function suggestion(path){
   return ['context','其他文本、配置或使用文档，建议确认生成时是否需要。']
 }
 
-async function scanProject(path,signal){
+export async function scanProject(path,signal,{exclude='',includeEmpty=false}={}){
   const root=await checkedDirectory(path,'项目路径')
   const files=[]
   const skipped={hidden:0,sensitive:0,generated:0,links:0,unsupported:0,tooLarge:0,nonText:0,empty:0,unreadable:0,limit:0}
@@ -119,6 +119,7 @@ async function scanProject(path,signal){
       signal?.throwIfAborted()
       if(++count>MAX_ENTRIES||files.length>=MAX_FILES||total>=MAX_SCAN_BYTES){limited=true;return}
       const {name}=entry,full=join(dir,name)
+      if(exclude&&inside(exclude,full)){skipped.generated++;continue}
       if(name.startsWith('.')){skipped.hidden++;continue}
       if(sensitiveName.test(name)){skipped.sensitive++;continue}
       if(entry.isSymbolicLink()){skipped.links++;continue}
@@ -130,7 +131,7 @@ async function scanProject(path,signal){
       }
       if(!entry.isFile()||!supported(name)){skipped.unsupported++;continue}
       let text
-      try{text=await readText(full,root)}catch{skipped.unreadable++;continue}
+      try{text=await readText(full,root,includeEmpty)}catch{skipped.unreadable++;continue}
       if(text.skip){skipped[text.skip]++;continue}
       if(total+text.size>MAX_SCAN_BYTES){skipped.limit++;continue}
       const path=relative(root,full).split(sep).join('/')
@@ -151,6 +152,10 @@ async function scanProject(path,signal){
   return {path:root,files,skipped,totalBytes:total,limited:limited||skipped.limit>0}
 }
 
+export function isEditableProjectPath(path){
+  const parts=path.split('/')
+  return supported(parts.at(-1))&&parts.every(part=>!part.startsWith('.')&&!sensitiveName.test(part)&&!skipDirs.has(part.toLowerCase()))
+}
 export async function inspectProject(path){
   const project=await scanProject(path)
   const files=project.files.map(({content,...file})=>file)

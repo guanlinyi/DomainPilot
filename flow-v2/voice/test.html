@@ -13,12 +13,13 @@
 <main>
 <header><div><h1>语音识别测试</h1><p id="model">正在检查本地识别模型…</p></div><a href="/">返回工作台 ↗</a></header>
 <section aria-label="音频输入">
-<div class="row"><label for="device">麦克风</label><select id="device"><option value="">系统默认麦克风</option></select><button id="start" class="primary">开始识别</button><button id="stop" disabled>停止</button></div>
+<div class="row"><label for="device">麦克风</label><select id="device"><option value="">系统默认麦克风</option></select><button id="start" class="primary">开始识别</button><button id="sample">用示例录音测试</button><button id="stop" disabled>停止</button></div>
 <div id="status" role="status">等待开始</div>
 <meter id="level" min="0" max="100" value="0" aria-label="输入音量"></meter>
 <div class="meta small"><span>麦克风音量 <span id="percent">0%</span></span><span id="duration">已接收 0.0 秒音频</span></div>
 <p id="deviceInfo" class="small">请开始识别后，说一句完整的话，随后稍作停顿。</p>
 </section>
+<section id="capture" hidden><h2>本次麦克风录音（最近 30 秒）</h2><audio id="micAudio" controls></audio> <button id="retryMic">重新识别这段录音</button></section>
 <section><h2>实时识别</h2><div id="partial" class="text" aria-live="polite">等待语音…</div></section>
 <section><div class="row"><h2>最终文字</h2><button id="clear" type="button">清空文字</button></div><div id="final" class="text" aria-live="polite">等待第一段文字…</div></section>
 <section aria-label="语音合成与设备设置">

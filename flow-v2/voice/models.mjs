@@ -34,7 +34,7 @@ export function availability(){
     tts:ttsFast||ttsQuality||ttsMelo,ttsFast,ttsQuality,ttsMelo,ttsVoices,defaultVoice,
     device:'CPU',
     finalAsr:qwenReady()?'qwen3':'zipformer',
-    asrModel:qwenReady()?'Qwen3-ASR 0.6B · Zipformer 实时草稿 + Silero VAD':useZh25()?'Zipformer Small CTC 普通话 INT8 2025-04-01 + Silero VAD':'Zipformer Small 中英双语 INT8 + Silero VAD',
+    asrModel:qwenReady()?'Qwen3-ASR 0.6B · Qwen 分段草稿 + Silero VAD':useZh25()?'Zipformer Small CTC 普通话 INT8 2025-04-01 + Silero VAD':'Zipformer Small 中英双语 INT8 + Silero VAD',
     ttsModel:defaultVoice==='melo'?'MeloTTS 中文/英文（44.1 kHz）':defaultVoice.startsWith('kokoro')?'Kokoro 82M v1.1-zh INT8（24 kHz）':'AISHELL3 VITS 低延迟中文（8 kHz）'
   }
 }

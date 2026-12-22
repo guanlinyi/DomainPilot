@@ -2,10 +2,10 @@
 // provider configuration and runs document generation in an isolated read-only directory.
 import {spawn,execFile} from 'node:child_process'
 import {promisify} from 'node:util'
-import {mkdir} from 'node:fs/promises'
+import {lstat,mkdir,realpath} from 'node:fs/promises'
 import {randomUUID} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
-import {join} from 'node:path'
+import {isAbsolute,join} from 'node:path'
 
 const root=fileURLToPath(new URL('./codex-runs/',import.meta.url))
 const execute=promisify(execFile)
@@ -19,12 +19,59 @@ export function parseCodexEvent(line,state){
 }
 function executable(config){return config.codexExecutable||'codex'}
 function environment(config){return {...process.env,...(config.codexHome?{CODEX_HOME:config.codexHome}:{})}}
+function providerArguments(config,env){
+ if(!config.local)return []
+ const local=config.local
+ const args=['--model',local.model,'-c','model_provider=domainpilot_gemma',
+  '-c','model_providers.domainpilot_gemma.name=Gemma',
+  '-c','model_providers.domainpilot_gemma.base_url='+local.baseURL,
+  '-c','model_providers.domainpilot_gemma.wire_api=responses']
+ if(local.apiKey){
+  env.DP_CODEX_GEMMA_KEY=local.apiKey
+  args.push('-c','model_providers.domainpilot_gemma.env_key=DP_CODEX_GEMMA_KEY')
+ }
+ return args
+}
+async function windowsCodexPath(env,signal){
+ const {stdout}=await execute('where.exe',['codex'],{env,signal,windowsHide:true,timeout:5000}).catch(()=>{
+  signal?.throwIfAborted()
+  throw Error('找不到 Codex CLI。请核对 PATH 或在模型设置中填写 Codex 路径。')
+ })
+ const command=stdout.split(/\r?\n/).map(line=>line.trim()).find(line=>/\.(?:exe|cmd)$/i.test(line))
+ if(!command)throw Error('找不到 Codex CLI 的 Windows 启动入口。')
+ return command
+}
 export async function codexHealth(config){
  try{
-  await execute(executable(config),['--version'],{env:environment(config),windowsHide:true,timeout:5000})
+  const env=environment(config)
+  if(process.platform==='win32'&&executable(config)==='codex')await windowsCodexPath(env)
+  else await execute(executable(config),['--version'],{env,windowsHide:true,timeout:5000})
   return true
  }catch{return false}
 }
+
+export async function prepareCodexTerminal({source,signal}){
+ if(typeof source!=='string'||!isAbsolute(source))throw Error('请输入源代码目录的绝对路径。')
+ const sourcePath=await realpath(source).catch(()=>{throw Error('找不到或无法读取此源代码目录。')})
+ if(!(await lstat(sourcePath)).isDirectory())throw Error('请选择源代码目录。')
+ signal?.throwIfAborted()
+ return {source:sourcePath,directory:sourcePath}
+}
+
+export async function codexTerminalCommand(config,signal){
+ const env=environment(config)
+ let command=executable(config)
+ const editingRules='新建文件直接在指定位置创建。修改已有文件时先在同一目录复制为原文件名_年月日时分秒毫秒.扩展名，只修改副本。整体修改文件夹时先在同级复制为原目录名_年月日时分秒毫秒，只修改副本。时间用数字，名称冲突时换用新时间。用户测试通过并明确同意后才能并入。删除、移动、重命名或覆盖原件前须征得用户同意。'
+ const args=['-c','developer_instructions='+editingRules,'--sandbox','workspace-write','--ask-for-approval','on-request',...providerArguments(config,env)]
+ if(process.platform!=='win32')return {command,args,env}
+ if(command==='codex')command=await windowsCodexPath(env,signal)
+ if(/\.cmd$/i.test(command)){
+  // The standard npm shim is a cmd script. No user text is passed to the command line.
+  return {command:env.ComSpec||'cmd.exe',args:'/d /s /c "codex.cmd '+args.join(' ')+'"',env}
+ }
+ return {command,args,env}
+}
+
 export async function generateCodex(config,messages,limit,signal,write=()=>{}){
  signal?.throwIfAborted()
  await mkdir(root,{recursive:true})
@@ -32,8 +79,10 @@ export async function generateCodex(config,messages,limit,signal,write=()=>{}){
  await mkdir(cwd)
  const prompt='You are an embedded model adapter for DomainPilot. Use only the supplied messages. Do not inspect the filesystem, run commands, or modify files. Return the requested final content. Keep to the requested output shape.\n'+JSON.stringify(messages)
  if(prompt.length>480000)throw Error('Codex 输入超过本次限制')
- const args=['exec','--json','--sandbox','read-only','--skip-git-repo-check','--ephemeral','-c','approval_policy="never"','-']
- const child=spawn(executable(config),args,{cwd,env:environment(config),stdio:['pipe','pipe','ignore'],windowsHide:true})
+ const env=environment(config)
+ const args=['exec','--json','--sandbox','read-only','--skip-git-repo-check','--ephemeral','-c','approval_policy="never"',
+  ...providerArguments(config,env),'-']
+ const child=spawn(executable(config),args,{cwd,env,stdio:['pipe','pipe','ignore'],windowsHide:true})
  const state={answer:'',completed:false,failed:false,toolUsed:false}
  let pending='',failure
  child.stdout.setEncoding('utf8')

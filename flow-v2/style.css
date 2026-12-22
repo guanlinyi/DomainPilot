@@ -142,6 +142,7 @@ dialog button.sub{padding:12px;display:flex;gap:14px}
 dialog h2{margin-right:auto}
 #content{margin-top:12px}
 dialog.wide{width:min(1070px,95vw)}
+.codex-console{height:min(62vh,650px);padding:8px;background:#12151a;border-radius:7px;overflow:hidden}
 .editor{display:grid;grid-template-columns:200px minmax(0,1fr);gap:10px;height:60vh}
 .editor nav{overflow:auto}
 .editor nav button{font:13px var(--mono);width:100%;justify-content:flex-start;text-align:left;padding:7px;background:none;border:1px solid transparent}
@@ -255,3 +256,9 @@ textarea::placeholder{color:var(--subtle)}
 .danger{color:#f0aaaa;border-color:#6e4149}
 @media(max-width:760px){#sessionList span{max-width:72px}.project-role select{max-width:112px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+#nativeTerminal{display:none}
+.native-mode:not(.view-logs) #nativeTerminal,.native-panel{display:flex;flex:1;min-height:0;flex-direction:column;overflow:hidden}
+.native-mode #chat,.native-mode #actions,.native-mode #voiceSpeak,.native-mode #newSession,.native-mode #sessionList{display:none!important}
+.native-panel>.codex-console{flex:1;min-height:0;height:auto}
+.native-panel>details,.native-panel>.caption{padding:0 12px;margin:2px 0}

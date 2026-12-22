@@ -6,8 +6,24 @@ function setStatus(message){
   $('status').textContent=message==='已识别，交给 Agent'?'识别完成，可以继续说话':message
   $('status').classList.toggle('error',/未开启|中断|无声|没有收到|断开|失败/.test(message))
 }
+let testingSample=false,frames=[],micUrl=''
+function showCapture(){
+  if(!frames.length)return
+  const size=frames.reduce((sum,frame)=>sum+frame.byteLength,0)
+  const header=new ArrayBuffer(44),view=new DataView(header)
+  const tag=(offset,text)=>new Uint8Array(header,offset,text.length).set(new TextEncoder().encode(text))
+  tag(0,'RIFF');view.setUint32(4,size+36,true);tag(8,'WAVE');tag(12,'fmt ')
+  view.setUint32(16,16,true);view.setUint16(20,1,true);view.setUint16(22,1,true)
+  view.setUint32(24,16000,true);view.setUint32(28,32000,true)
+  view.setUint16(32,2,true);view.setUint16(34,16,true);tag(36,'data');view.setUint32(40,size,true)
+  if(micUrl)URL.revokeObjectURL(micUrl)
+  micUrl=URL.createObjectURL(new Blob([header,...frames],{type:'audio/wav'}))
+  $('micAudio').src=micUrl;$('capture').hidden=false
+}
 function renderControls(){
-  $('start').disabled=control.active||control.starting
+  $('retryMic').disabled=testingSample||control.active||control.starting
+  $('sample').disabled=testingSample||control.active||control.starting
+  $('start').disabled=testingSample||control.active||control.starting
   $('stop').disabled=!control.active&&!control.starting
   $('device').disabled=control.active||control.starting
 }
@@ -31,7 +47,7 @@ const control=createVoiceControl({
   onInputLevel:(level,frame)=>{
     $('level').value=level
     $('percent').textContent=level+'%'
-    if(frame){totalSamples+=frame.samples;$('duration').textContent='已接收 '+(totalSamples/16000).toFixed(1)+' 秒音频'}
+    if(frame){frames.push(frame.pcm);if(frames.length>300)frames.shift();totalSamples+=frame.samples;$('duration').textContent='已接收 '+(totalSamples/16000).toFixed(1)+' 秒音频'}
   },
   onDevice:info=>{
     const rate=info.sampleRate||info.settings.sampleRate
@@ -40,6 +56,7 @@ const control=createVoiceControl({
   }
 })
 $('start').onclick=async()=>{
+  frames=[];$('micAudio').pause();$('capture').hidden=true
   totalSamples=0
   $('duration').textContent='已接收 0.0 秒音频'
   $('start').disabled=true;$('stop').disabled=false;$('device').disabled=true
@@ -47,7 +64,53 @@ $('start').onclick=async()=>{
   catch(error){setStatus('语音未开启：'+error.message)}
   finally{renderControls()}
 }
-$('stop').onclick=async()=>{await control.stop();renderControls()}
+$('sample').onclick=()=>testRecording(false)
+$('retryMic').onclick=()=>testRecording(true)
+async function testRecording(mic){
+  const label=mic?'麦克风录音':'示例录音'
+  testingSample=true;renderControls()
+  setStatus('正在识别'+label+'…')
+  $('partial').textContent=''
+  let session
+  async function post(path,body,type){
+    const response=await fetch(path,{method:'POST',headers:{'Content-Type':type},body})
+    const result=await response.json()
+    if(!response.ok)throw Error(result.message||'语音请求失败')
+    return result
+  }
+  try{
+    let pcm
+    if(mic){
+      // Supply a definite end of speech even if the capture ended mid-utterance.
+      pcm=new Uint8Array(await new Blob([...frames,new Uint8Array(48000)]).arrayBuffer())
+    }else{
+      const file=await fetch('/voice/sample.wav')
+      if(!file.ok)throw Error('无法读取示例录音')
+      pcm=new Uint8Array(await file.arrayBuffer()).subarray(44)
+    }
+    const ready=await post('/voice/session','{}','application/json')
+    session=encodeURIComponent(ready.session)
+    let words=[]
+    for(let offset=0;offset<pcm.length;offset+=3200){
+      const result=await post('/voice/chunk?id='+session,pcm.subarray(offset,offset+3200),'application/octet-stream')
+      words.push(...result.finals.map(item=>item.text))
+      if(ready.finalModel!=='qwen3')$('partial').textContent=[...words,result.partial].filter(Boolean).join(' ')
+    }
+    if(ready.finalModel==='qwen3'){
+      const final=await post('/voice/transcribe?id='+session,pcm,'application/octet-stream')
+      words=[final.text]
+    }
+    const text=words.join(' ').trim()
+    if(!text)throw Error(label+'未识别出文字')
+    transcript.push(text);$('final').textContent=transcript.join('\n')
+    setStatus(label+'识别完成')
+  }catch(e){setStatus(label+'测试失败：'+e.message)}
+  finally{
+    if(session)await post('/voice/stop?id='+session,'{}','application/json').catch(()=>{})
+    testingSample=false;renderControls()
+  }
+}
+$('stop').onclick=async()=>{await control.stop();showCapture();renderControls()}
 $('clear').onclick=()=>{transcript=[];$('final').textContent='等待第一段文字…'}
 window.addEventListener('pagehide',()=>{void control.stop()})
 void loadDevices().catch(()=>{})

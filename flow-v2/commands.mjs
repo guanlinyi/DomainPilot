@@ -1,3 +1,34 @@
+export function directoryQuery(text){
+ const s=text.trim().replace(/[。！？?]+$/u,'').replace(/^(?:请|麻烦)?\s*(?:帮我)?\s*/u,'')
+ const match=s.match(/^(?:查(?:看)?(?:一下)?|查询|看(?:一看|一下|看)?|列出|显示|浏览)?\s*[:：]?\s*(.*?)\s*(?:里面的?|里的?|下面的?|下的?|中的?|的)?\s*(有(?:哪些|什么|几个)|包含(?:哪些|什么))?\s*(?:所有|全部)?\s*(文件和文件夹|文件夹和文件|文件夹|子文件夹|子目录|目录|文件)\s*吧?$/u)
+ if(!match)return null
+ const location=match[1].trim().replace(/^["'“「](.+)["'”」]$/u,'$1')
+ const foldersOnly=/^(?:文件夹|子文件夹|子目录|目录)$/u.test(match[3])
+ if(!location&&!foldersOnly&&!match[2])return null
+ if(/^(?:当前|这个|本)?工作区(?:根(?:目录)?)?$/u.test(location))return {scope:'workspace',foldersOnly}
+ if(/^(?:当前|这个|本)?(?:修改草稿|草稿|副本)(?:根(?:目录)?)?$/u.test(location))return {scope:'draft',foldersOnly}
+ if(!location||/^(?:当前|这个|本|我的)?(?:项目|工程|源代码|DomainPilot)(?:根(?:目录)?)?$/iu.test(location))
+  return {scope:'project',foldersOnly}
+ if(/^(?:[a-z]:[\\/]|\\\\[^\\]+\\|\/).*$/iu.test(location))
+  return {scope:'path',path:location,foldersOnly}
+ return null
+}
+
+export function emptyFileRequest(text){
+ const s=text.trim().replace(/[。！？?]+$/u,'')
+ const match=s.match(/^(?:请|麻烦)?\s*(?:帮我|给我)?\s*(?:在\s*((?:当前|本)?(?:工作区|草稿|副本)|(?:当前|本)?项目(?:根目录)?)(?:里|中|下)?\s*)?(?:新建|创建)\s*(?:一个|一份)?\s*(?:空白?的?)?\s*(?:文件\s*[:：]?\s*)?(.+?)\s*(?:吧)?$/u)
+ if(!match)return null
+ const [,location='',value]=match
+ const path=value.replace(/\s*(?:这个)?文件$/u,'').trim()
+ const name=path.match(/^["'“「\x60](.+)["'”」\x60]$/u)?.[1]??path
+ const absolute=/^(?:[a-z]:[\\/]|\\\\[^\\]+\\|\/)/iu.test(name)
+ if(name===path&&(/^(?:工作流|流程)(?!\.)|然后|并且|并写|并在|并添加|里面|内容是|内容为|写入/u.test(name)||
+   (!absolute&&/\s/u.test(name))))return null
+ if(/[:：<>"|?*\x00-\x1f，,；;。]/u.test(name.replace(/^[a-z]:(?=[\\/])/i,''))||
+   !/[\\/a-z0-9_\p{L}-]\.[a-z0-9_+-]+$/iu.test(name))return null
+ return {path:name,scope:location.endsWith('工作区')?'workspace':/(?:草稿|副本)$/u.test(location)?'draft':'project'}
+}
+
 export function diff(a,b){
  const x=a==null?[]:a.split('\n'),y=b==null?[]:b.split('\n')
  if(a===b)return x.map((line,i)=>({line,a:i+1,b:i+1,mode:''}))

@@ -1,5 +1,5 @@
 import {palette,initial,chain,node,traceGraph,order,insert,omit,link,arrange,wire,W,H,requireFlow} from './graph.mjs'
-import {diff,interpret} from './commands.mjs'
+import {diff,directoryQuery,emptyFileRequest,interpret} from './commands.mjs'
 import {getTrace,tracePlan} from './engine.mjs'
 import {verify} from './verify.mjs'
 import {refs} from './artifacts.mjs'
@@ -29,7 +29,9 @@ let mode='offline',available=false,editor=true,task=null,waiting=null,willPause=
 const versions={},projects={},recent=[]
 const chats=createSessions(localStorage)
 let switchingSession=true,sessionTimer
-let taskKind='',modelLabel='Gemma · 12B',realSelection=null,realReport=null
+let taskKind='',modelLabel='Gemma · 12B',realSelection=null,realReport=null,activeDraft=null
+let modelBackend='openai',activeModelSource='local'
+const modelSources=[['local','本地 Gemma'],['company','公司 API']]
 let keepEditor=false
 try{keepEditor=localStorage.getItem('dp2.editorReturn')==='keep'}catch{}
 function editorPreference(keep){
@@ -47,6 +49,7 @@ async function selectWorkspace(path){
  try{
  const data=await request('/workspace',path?{path}:{reset:true})
  if(basePath!==data.base){
+ if(activeDraft)setActiveDraft(null)
  snapshots.clear()
  for(const key in versions)delete versions[key]
  for(const g of Object.values(projects))if(g)clean(g)
@@ -58,6 +61,7 @@ async function selectWorkspace(path){
  $('workspace').title=basePath
  try{localStorage.setItem('dp2.workspace',chosenPath)}catch{}
  log('工作区　'+basePath)
+ choices()
  }finally{changing=false}
 }
 $('workspace').onclick=()=>{
@@ -229,13 +233,18 @@ function log(s,c=''){
  line(s,new Date().toTimeString().slice(0,8),c,$('logs'));$('count').textContent=++logCount
 }
 function fail(e){const text=e.name==='AbortError'?'已停止当前任务。':e.message||String(e);line(text,'提示','bad');log(text,'bad');hint(text)}
-function showTab(id){for(const k of ['logs','chat'])$(k).hidden=k!==id
+function showTab(id){$('terminal').classList.toggle('view-logs',id==='logs');for(const k of ['logs','chat'])$(k).hidden=k!==id
  $('agent').classList.toggle('active',id==='chat');$('events').classList.toggle('active',id==='logs')
  $(id).scrollTop=$(id).scrollHeight
 }
 function choices(){
  const bar=$('actions');bar.replaceChildren()
  if(task){if(waiting)btn(bar,'继续执行',resume);btn(bar,'停止任务',stop);return}
+ btn(bar,activeDraft?'评审修改草稿':'修改草稿',()=>activeDraft?openDraftReview(activeDraft):draftPicker())
+ if(activeDraft){
+ btn(bar,'退出草稿模式',()=>setActiveDraft(null))
+ return
+ }
  if(project==='real'){
  btn(bar,'选择真实项目',()=>projectImport())
  if(realSelection)btn(bar,'生成并评估',()=>run(''))
@@ -322,6 +331,7 @@ function acceptVoice(transcript){
    return
  }
  const submitted=draft.trim()
+ if(mode==='model'&&modelBackend==='codex')return submit(submitted)
  const command=interpret(submitted,current().nodes).op
  if(command==='stop')voicePending.length=0
  const immediate=['stop','resume','pause','show','enter','list','files','back','break'].includes(command)
@@ -379,6 +389,12 @@ $('voiceSpeak').onclick=async()=>{
  updateVoice(voiceReading?'语音回复已开启':'语音回复已关闭')
  }catch(e){updateVoice(e.message||'无法连接语音服务')}
 }
+let sendCodexTranscript,disposeCodexView
+function clearCodexView(){
+ sendCodexTranscript=null
+ disposeCodexView?.()
+ disposeCodexView=null
+}
 function modal(title,wide=false){
  const d=$('modal');d.classList.toggle('wide',wide);$('mtitle').textContent=title;$('content').replaceChildren()
  if(!d.open)d.showModal()
@@ -393,6 +409,211 @@ function field(p,title,value,type='text'){
 function choose(p,title,options,value){el(p,'h3',title);const s=el(p,'select');for(const [k,name] of options)el(s,'option',name).value=k;s.value=value;return s}
 function menu(p,title,desc,fn){
  const b=btn(p,'',()=>{close();fn()},'sub');const label=el(b,'div');el(label,'b',title);el(label,'div',desc,'caption');return b
+}
+function setActiveDraft(id){
+ activeDraft=id
+ choices()
+ $('input').placeholder=id?'描述你希望 Agent 在副本里完成的修改…':'描述需求、修改节点，或询问故障原因…'
+}
+let terminalMountKey=''
+async function mountTerminal(key){
+ const host=$('nativeTerminal')
+ clearCodexView()
+ host.replaceChildren()
+ terminalMountKey=key
+ if(!key)return
+ const panel=el(host,'div','','native-panel')
+ const status=el(panel,'p','正在连接 Codex…','caption')
+ try{
+ const existing=await request('/codex/terminal')
+ if(!panel.isConnected)return
+ const session=existing||await request('/codex/terminal',{source:!activeDraft&&project==='real'?realSelection?.path||'':'',changeDraftId:activeDraft||undefined,modelSource:activeModelSource})
+ if(!panel.isConnected)return
+ status.remove()
+ await showCodexTerminal(panel,session)
+ }catch(e){
+ if(!panel.isConnected)return
+ status.textContent=e.message
+ btn(panel,'重试',()=>mountTerminal(key))
+ }
+}
+async function showCodexTerminal(p,session){
+ if(session.modelSource!==activeModelSource)el(p,'p','当前会话仍使用'+(session.modelSource==='company'?'公司 API':'本地 Gemma')+'，输入 /exit 后重新启动即可使用新配置。','caption')
+ const status=el(p,'p','正在连接 Codex…','caption')
+ status.setAttribute('role','status')
+ const box=el(p,'div','','codex-console')
+ try{
+ const [{Terminal},{FitAddon}]=await Promise.all([import('/codex-assets/xterm.mjs'),import('/codex-assets/addon-fit.mjs')])
+ if(!box.isConnected)return
+ const terminal=new Terminal({fontSize:14,scrollback:3000,theme:{background:'#12151a',foreground:'#ebeff5'}})
+ terminal.parser.registerOscHandler(7501,value=>{
+ const state=value.match(/^state=(working|done|idle):app=codex$/)?.[1]
+ if(state)status.textContent={working:'Codex 正在处理',done:'Codex 已完成本轮',idle:'Codex 等待输入'}[state]
+ return false
+ })
+ const fit=new FitAddon()
+ terminal.loadAddon(fit)
+ terminal.open(box)
+ // Let browser copy/paste events reach xterm's clipboard handlers.
+ terminal.attachCustomKeyEventHandler(event=>{
+ const key=event.key.toLowerCase()
+ if(event.ctrlKey&&!event.altKey&&!event.metaKey&&
+    (key==='v'||(key==='c'&&terminal.hasSelection())))return false
+ return true
+ })
+ terminal.textarea?.setAttribute('aria-label','Codex 终端输入')
+ const url=new URL('/codex/terminal/socket',location.href)
+ url.protocol='ws:'
+ url.searchParams.set('id',session.id)
+ const socket=new WebSocket(url)
+ const send=event=>{if(socket.readyState===WebSocket.OPEN)socket.send(JSON.stringify(event))}
+ terminal.onData(data=>{
+ if(data.length<=8192){send({type:'input',data});return}
+ const characters=[...data]
+ for(let start=0;start<characters.length;start+=8192)
+ send({type:'input',data:characters.slice(start,start+8192).join('')})
+ })
+ let sentCols=0,sentRows=0
+ function resize(){
+ if(!box.clientWidth||!box.clientHeight)return
+ fit.fit()
+ if(socket.readyState!==WebSocket.OPEN||(sentCols===terminal.cols&&sentRows===terminal.rows))return
+ sentCols=terminal.cols;sentRows=terminal.rows
+ send({type:'resize',cols:terminal.cols,rows:terminal.rows})
+ }
+ const observer=new ResizeObserver(resize)
+ observer.observe(box)
+ let ended=false
+ socket.onopen=()=>{
+ status.textContent='已连接 Codex';resize();terminal.focus()
+ if(!p.isConnected)return
+ sendCodexTranscript=text=>{
+ if(ended||socket.readyState!==WebSocket.OPEN)return false
+ terminal.paste(text)
+ send({type:'input',data:'\r'})
+ return true
+ }
+ }
+ socket.onmessage=e=>{
+ const event=JSON.parse(e.data)
+ if(event.type==='data')terminal.write(event.data)
+ if(event.type==='exit'){
+ ended=true
+ status.textContent='Codex 已退出（退出码 '+event.code+'）';btn(p,'重新启动',()=>mountTerminal(terminalMountKey))
+ }
+ }
+ socket.onclose=()=>{if(!ended&&p.isConnected){status.textContent='连接已断开';btn(p,'重新连接',()=>mountTerminal(terminalMountKey))}}
+ disposeCodexView=()=>{observer.disconnect();socket.close();terminal.dispose()}
+ }catch(e){status.textContent='无法显示 Codex 终端：'+e.message}
+}
+async function draftPicker(){
+ const p=modal('修改草稿')
+ const path=field(p,'源代码目录','')
+ path.setAttribute('aria-label','源代码目录')
+ el(p,'p','把有权用于公司模型的 UTF-8 源码和文档导入独立副本。测试后，在评审页确认要合入原目录的差异。','caption')
+ const actions=el(p,'div','','wrap'),notice=el(p,'p','','info')
+ btn(actions,'浏览…',async()=>{
+ try{const data=await request('/browse',{});if(data.path)path.value=data.path}
+ catch(e){notice.textContent=e.message}
+ })
+ const create=btn(actions,'创建修改副本',async()=>{
+ try{
+ create.disabled=true;notice.textContent='正在导入源代码…'
+ const draft=await request('/draft/import',{path:path.value.trim()})
+ setActiveDraft(draft.id)
+ draftReview(draft)
+ }catch(e){notice.textContent=e.message}
+ finally{create.disabled=false}
+ },'primary')
+ const list=el(p,'div')
+ try{
+ for(const item of await request('/drafts')){
+ menu(list,item.source,item.mergedAt?'已合入':new Date(item.createdAt).toLocaleString(),()=>openDraftReview(item.id))
+ }
+ }catch(e){notice.textContent=e.message}
+}
+async function openDraftReview(id){
+ try{draftReview(await request('/draft/review',{id}))}catch(e){fail(e)}
+}
+function draftReview(data){
+ const p=modal('评审修改草稿',true)
+ el(p,'p','源目录　'+data.source,'info')
+ el(p,'p','测试副本　'+data.directory,'info')
+ const actions=el(p,'div','','wrap')
+ btn(actions,'复制副本路径',async()=>{
+ try{await navigator.clipboard.writeText(data.directory);hint('已复制副本路径')}
+ catch{hint('可选中上方的副本路径手动复制。')}
+ })
+ btn(actions,'刷新差异',()=>openDraftReview(data.id))
+ btn(actions,'打开其他草稿',draftPicker)
+ if(!data.mergedAt&&!data.recovering)btn(actions,'在终端编辑此副本',()=>{
+ setActiveDraft(data.id);close();$('input').focus()
+ },'primary')
+ if(data.limited)el(p,'p','项目超过导入上限，副本只包含已导入的文件。','bad')
+ const notice=el(p,'p',data.mergedAt?'已合入源目录 · '+new Date(data.mergedAt).toLocaleString():'','info')
+ notice.setAttribute('role','status')
+ let busy=false
+ async function act(action,body){
+ if(busy)return
+ busy=true
+ try{
+ const result=await request(action,{id:data.id,...body})
+ if(action==='/draft/merge'){
+ if(activeDraft===data.id)setActiveDraft(null)
+ line('已合入源代码 · '+result.files+' 个文件','修改草稿')
+ await openDraftReview(data.id)
+ }else draftReview(result)
+ }catch(e){notice.textContent=e.message}
+ finally{busy=false}
+ }
+ if(data.pending.length){
+ el(p,'h3','待批准的副本操作')
+ for(const item of data.pending){
+ const row=el(p,'div','','wrap')
+ const label=item.type==='move'?'移动 '+item.path+' → '+item.to:'删除 '+item.path
+ el(row,'span',label)
+ btn(row,'批准'+(item.type==='move'?'移动':'删除'),()=>act('/draft/decide',{operationId:item.id,approve:true}))
+ btn(row,'拒绝',()=>act('/draft/decide',{operationId:item.id,approve:false}))
+ }
+ }
+ if(data.moves.length)for(const move of data.moves)el(p,'p','副本移动　'+move.from+' → '+move.to,'caption')
+ if(!data.changes.length){
+ if(!data.mergedAt)notice.textContent='暂无差异。可以在终端描述需要修改的内容。'
+ return
+ }
+ const box=el(p,'div','','editor'),nav=el(box,'nav'),code=el(box,'pre')
+ function render(change){
+ code.replaceChildren()
+ for(const row of diff(change.before,change.after)){
+ const view=el(code,'div','',row.mode)
+ el(view,'span',String(row.b||row.a||''))
+ view.append(document.createTextNode(row.line))
+ }
+ }
+ for(const change of data.changes){
+ const label=(change.after===null?'删除　':change.before===null?'新增　':'修改　')+change.path
+ btn(nav,label,()=>render(change))
+ }
+ render(data.changes[0])
+ if(data.mergedAt||data.pending.length)return
+ if(data.recovering)notice.textContent='上次合入被中断。请核对差异后恢复合入。'
+ function check(label){
+ const line=el(p,'label','','wrap')
+ const input=el(line,'input')
+ input.type='checkbox';input.style.width='auto'
+ line.append(document.createTextNode(label))
+ return input
+ }
+ const tested=check('我已在上面所示的副本上测试通过，并核对了当前差异')
+ const deleted=data.changes.filter(change=>change.after===null).map(change=>change.path)
+ const dangerous=deleted.length?check('我同意从源目录删除或移走：'+deleted.join('、')):null
+ const merge=btn(p,data.recovering?'恢复合入':'确认合入源代码',()=>act('/draft/merge',{
+ revision:data.revision,tested:tested.checked,approved:true,dangerous:dangerous?.checked===true
+ }),'primary')
+ function update(){merge.disabled=!tested.checked||Boolean(dangerous&&!dangerous.checked)}
+ tested.onchange=update
+ if(dangerous)dangerous.onchange=update
+ update()
 }
 function closeDetails(){selected=null;$('details').hidden=true;document.querySelectorAll('.node.selected').forEach(n=>n.classList.remove('selected'))}
 function transform(){
@@ -676,6 +897,34 @@ function editorMode(){
  menu(p,'自动启动 · 保留窗口','写入后保留专用窗口，方便检查文件。网页继续完成编译和验证。',()=>editorPreference(true))
  menu(p,'自动启动 · 自动返回','写入完成后请求关闭没有其他操作的专用窗口，返回工作流。',()=>editorPreference(false))
  menu(p,'本地文件模式','不打开 VS Code，由服务写入新工程并编译。',()=>{editor=false;choices()})
+ menu(p,'VS Code 路径设置','配置本机 Code.exe 的位置。',editorConfigDialog)
+}
+async function editorConfigDialog(){
+ const p=modal('VS Code 路径设置')
+ const path=field(p,'Code.exe 完整路径','')
+ path.setAttribute('aria-label','Code.exe 完整路径')
+ path.placeholder='C:\\Program Files\\Microsoft VS Code\\Code.exe'
+ path.disabled=true
+ el(p,'p','留空时使用 DP_VSCODE_EXE 或自动查找常见安装位置。','caption')
+ const status=el(p,'p','正在读取设置…','info')
+ status.setAttribute('role','status')
+ const describe=config=>config.executable?'当前使用：'+config.executable:'尚未找到 VS Code，请填写实际安装路径。'
+ const save=btn(p,'保存路径',async()=>{
+ try{
+ save.disabled=true
+ const config=await request('/editor/config',{path:path.value})
+ path.value=config.path
+ status.textContent='设置已保存。'+describe(config)
+ }catch(e){status.textContent=e.message}
+ finally{save.disabled=false}
+ },'primary')
+ save.disabled=true
+ try{
+ const config=await request('/editor/config')
+ path.value=config.path
+ status.textContent=describe(config)
+ }catch(e){status.textContent=e.message}
+ finally{path.disabled=false;save.disabled=false}
 }
 function reportChanges(snapshot,previous){
  const list=Object.entries(snapshot.files).map(([file,body])=>{
@@ -695,23 +944,42 @@ function reportChanges(snapshot,previous){
 async function modelConfigDialog(){
  try{
  const config=await request('/model/config')
- const p=modal('模型与执行后端')
- const backend=choose(p,'执行后端',[['openai','OpenAI 兼容 API · 自有工程 Agent'],['codex','Codex CLI · 使用已配置的公司 Agent']],config.backend)
- const url=field(p,'API 基础地址（OpenAI 兼容后端）',config.baseURL)
- const model=field(p,'模型标识',config.model)
- const env=field(p,'密钥环境变量',config.apiKeyEnv)
- const key=field(p,'本次服务密钥（选填，关闭服务后清除）','','password')
- key.placeholder=config.hasKey?'密钥已配置 · 不变请留空':'未设置密钥'
+ const p=modal('Agent 与模型接入')
+ const backend=choose(p,'Agent 实现',[['openai','研究 Agent'],['codex','原生 Codex CLI']],config.backend)
+ const modelSource=choose(p,'模型接入',modelSources,config.modelSource)
+ const api=el(p,'div')
+ const url=field(api,'API 基础地址',config.baseURL)
+ const model=field(api,'模型标识',config.model)
+ const env=field(api,'密钥环境变量',config.apiKeyEnv)
+ const key=field(api,'本次服务密钥（选填，关闭服务后清除）','','password')
  const codex=field(p,'Codex 可执行程序（codex 或 .exe 完整路径）',config.codexExecutable)
  const home=field(p,'Codex 配置目录（留空复用当前用户设置）',config.codexHome)
- el(p,'p','Codex 模式复用自身已配置的模型与认证。直接 API 模式保存地址、模型和密钥变量名，输入的密钥只保留在本次服务内存。','caption')
+ const help=el(p,'p','','caption')
+ function refreshAgent(){
+ api.hidden=backend.value==='codex'&&modelSource.value==='company'
+ help.textContent=api.hidden?'公司 API 使用 Codex 自己的配置和认证。保存后可直接在左侧终端验证。':
+ backend.value==='codex'?'Codex 通过 Responses API 连接本地 Gemma。':'研究 Agent 通过 Chat Completions 接入选定的模型。'
+ }
+ function loadProfile(){
+ const profile=config.profiles[modelSource.value]
+ url.value=profile.baseURL;model.value=profile.model;env.value=profile.apiKeyEnv;key.value=''
+ key.placeholder=modelSource.value===config.modelSource&&config.hasKey?'密钥已配置 · 不变请留空':'留空时使用所填的密钥环境变量'
+ refreshAgent()
+ }
+ backend.onchange=refreshAgent
+ modelSource.onchange=loadProfile
+ loadProfile()
  const result=el(p,'p','','info')
  btn(p,'保存并检测',async()=>{
  try{
- const saved=await request('/model/config',{backend:backend.value,baseURL:url.value,model:model.value,apiKeyEnv:env.value,...(key.value?{apiKey:key.value}:{}),codexExecutable:codex.value,codexHome:home.value})
+ const profile=api.hidden?{}:{baseURL:url.value,model:model.value,apiKeyEnv:env.value,...(key.value?{apiKey:key.value}:{})}
+ const saved=await request('/model/config',{backend:backend.value,modelSource:modelSource.value,...profile,codexExecutable:codex.value,codexHome:home.value})
+ Object.assign(config,saved)
  key.value=''
+ modelBackend=saved.backend;activeModelSource=saved.modelSource
  modelLabel=saved.backend==='codex'?'Codex CLI':saved.model
  available=saved.reachable
+ close();showTab('chat')
  mode='model';modeUI()
  result.textContent=saved.backend==='codex'?(available?'Codex CLI 已检测到，API 将在实际任务中验证。':'未检测到 Codex CLI，请核对可执行程序。'):(available?'模型接口已响应。':'未确认 /models 响应，若公司接口不提供模型列表，可尝试实际运行。')
  line('模型后端已更新 · '+modelLabel,'设置','muted')
@@ -900,15 +1168,33 @@ async function runRealProject(text){
  }catch(e){if(activeNode)complete(activeNode,e.message,'error');throw e}
  finally{scheduleSessionSave()}
 }
+let priorTerminalHeight='',nativeTerminalHeight=''
 function modeUI(){
- $('mode').querySelector('span').textContent=mode==='offline'?'离线规则':modelLabel
+ const native=mode==='model'&&modelBackend==='codex'
+ const label=mode==='offline'?'离线规则':native?'Codex':'研究 Agent'
+ $('mode').querySelector('span').textContent=label
+ $('agentLabel').textContent=native?'Codex 终端':label
+ if(native!==$('terminal').classList.contains('native-mode')){
+ const style=document.body.style
+ if(native){
+ priorTerminalHeight=style.getPropertyValue('--terminal')
+ style.setProperty('--terminal',nativeTerminalHeight||'min(76dvh, 720px)')
+ }else{
+ nativeTerminalHeight=style.getPropertyValue('--terminal')
+ if(priorTerminalHeight)style.setProperty('--terminal',priorTerminalHeight)
+ else style.removeProperty('--terminal')
+ }
+ }
+ $('terminal').classList.toggle('native-mode',native)
+ const key=native?activeModelSource:''
+ if(key!==terminalMountKey){showTab('chat');mountTerminal(key)}
  $('mode').classList.toggle('live',mode==='model')
 }
 $('mode').onclick=()=>{
  if(task)return
  const p=modal('执行方式')
- menu(p,modelLabel,available?'已配置模型后端 · 生成代码、解释和分析':'连接状态未确认，可以尝试运行',()=>{mode='model';modeUI()})
- menu(p,'模型与后端设置','OpenAI 兼容 API、认证或已安装的 Codex CLI',modelConfigDialog)
+ el(p,'p','当前状态　'+$('mode').querySelector('span').textContent,'caption')
+ menu(p,'Agent 与模型接入','选择研究 Agent 或原生 Codex，以及本地 Gemma 或公司 API。',modelConfigDialog)
  menu(p,'离线规则','不调用模型。仅使用已验证的确定性规则。',()=>{mode='offline';modeUI()})
 }
 $('help').onclick=()=>{
@@ -1021,9 +1307,14 @@ function done(n,text,s='ok'){
 function evidence(n,items){
  n.children=items.map(([title,input,operation,output,details,status],i)=>({...node(n.id+'_'+i,n.kind,title,input,operation,output),status:status||'ok',evidence:details||output}))
 }
-async function chat(text,context){
- if(mode==='offline')throw Error('这条指令需要模型。可在终端右上角切换为 Gemma。')
- const b=line('','Gemma')
+async function chat(text,context,{workspaceTools=false,changeDraftId}={}){
+ const localDirectory=workspaceTools&&directoryQuery(text)
+ const localFile=workspaceTools&&emptyFileRequest(text)
+ if(mode==='offline'&&!localDirectory&&!localFile)throw Error('这条指令需要模型。请在终端右上角切换到已配置的模型。')
+ const b=line('',localDirectory?'本机目录':localFile?'本机文件':modelLabel)
+ const progress=localDirectory||localFile?null:el($('chat'),'p','正在发出请求…','muted')
+ progress?.setAttribute('role','status')
+ $('chat').scrollTop=$('chat').scrollHeight
  const turn=voiceTurn
  const readAloud=voiceReading&&voiceController&&!voiceSpeaking
  let speechDraft=''
@@ -1036,12 +1327,23 @@ async function chat(text,context){
    speechDraft.length>=24&&!speechDraft.includes('```')?Array.from(speechDraft).slice(0,24).join('').length:speechChunkLength(speechDraft,final)
  if(length){queueSpeech(speechDraft.slice(0,length));speechDraft=speechDraft.slice(length)}
  }
- await stream('/chat',{text,context,spoken:!!readAloud},e=>{
+ const projectPath=workspaceTools&&project==='real'?realSelection?.path:undefined
+ try{await stream('/chat',{text,context,spoken:!!readAloud,workspaceTools,changeDraftId,projectPath},e=>{
+ if(e.type==='progress'&&progress)progress.textContent=e.message
+ if(e.type==='tool'){
+ const names={list_workspace_versions:'查询工程版本',get_workspace_build_results:'查询编译结果',
+   list_local_files:'浏览本机目录',read_local_file:'读取本机文件',create_local_draft:'创建本机代码草稿',create_local_file:'新建本机文件',
+   list_draft_files:'列出副本文件',read_draft_file:'读取副本文件',write_draft_file:'写入副本文件',
+   replace_draft_text:'修改副本内容',request_draft_delete:'申请删除副本文件',request_draft_move:'申请移动副本文件'}
+ log((names[e.name]||e.name)+(e.ok?' · 完成':' · 未完成'),e.ok?'':'bad')
+ if(progress)progress.textContent='工具调用已返回，正在等待模型继续…'
+ }
  if(e.type==='token'){
+ progress?.remove()
  b.textContent+=e.token;$('chat').scrollTop=$('chat').scrollHeight
  if(readAloud&&turn===voiceTurn){speechDraft+=e.token;flushSpeech()}
  }
- })
+ })}finally{progress?.remove()}
  if(!b.textContent)throw Error('模型没有返回内容。')
  recent.push(['Agent',b.textContent.slice(0,500)]);if(recent.length>10)recent.shift()
  scheduleSessionSave()
@@ -1072,12 +1374,15 @@ async function execute(text){
  let returnMarker
  async function ensureEditor(n){
  if(!editor||editing)return
+ task.signal.throwIfAborted()
  if(!keepEditor){
  returnMarker=crypto.randomUUID().replaceAll('-','')
  document.title=normalTitle+' · '+returnMarker
  }
  line('启动 VS Code…','执行','muted')
- editing=await request('/editor/start',{text:cleanText(text),staged:true,returnMarker},task.signal)
+ // Keep the start reply so a stop requested during launch can still finish this session.
+ editing=await request('/editor/start',{text:cleanText(text),staged:true,returnMarker})
+ task.signal.throwIfAborted()
  if(editing.activationRequested===false)line(editing.raisedWithoutFocus?'已请求将 VS Code 显示在窗口最上层。':'Windows 未确认 VS Code 位于前台。','编辑器',editing.raisedWithoutFocus?'muted':'bad')
  else recordAction(n,editing.activationMethod==='handoff'?'VS Code 已就绪 · 确认前台':'VS Code 已就绪')
  }
@@ -1135,7 +1440,8 @@ async function execute(text){
  else if(typeof window.focus==='function')window.focus()
  if(result.returnRequested===false)line('Windows 未确认网页已恢复前台。','编辑器','muted')
  }
- }finally{if(returnMarker)document.title=normalTitle}
+ }catch(e){line('VS Code 会话关闭未确认 · '+e.message,'编辑器','bad')}
+ finally{if(returnMarker)document.title=normalTitle}
  }
  try{
  for(const n of sequence){
@@ -1364,15 +1670,41 @@ async function run(text){
  task=null;taskKind='';waiting=null;willPause=false;render();controls();persistSession();queueMicrotask(drainVoice)
  }
 }
+async function conversation(text,changeDraftId){
+ task=new AbortController();taskKind='conversation';controls()
+ try{
+ await chat(text,{project:names[project],nodes:current().nodes.map(n=>({title:n.title,status:n.status,output:n.output})),selected:selectedNode()?.evidence?.slice(0,4000),recent},
+   {workspaceTools:true,changeDraftId})
+ }finally{task=null;taskKind='';controls();persistSession();queueMicrotask(drainVoice)}
+}
 async function submit(text){
  text=text.trim();if(!text)return
+ if(mode==='model'&&modelBackend==='codex'){
+ if(!sendCodexTranscript?.(text)){updateVoice('Codex 终端未连接，文字已保留');return}
+ voiceController?.discardPending();resetVoiceDraft();fill('');updateVoice('已发送到 Codex');return
+ }
  if(voiceDraftBase!==null)voiceController?.discardPending()
  resetVoiceDraft();fill('');showTab('chat');line(text,'你','user')
  const c=interpret(text,current().nodes)
  try{
+ if(directoryQuery(text)||emptyFileRequest(text)){
+ if(task)return line('有任务正在执行，请等待或停止任务。')
+ return await conversation(text,activeDraft||undefined)
+ }
+ if(activeDraft){
+ if(c.op==='stop')return stop()
+ if(task)return line('Agent 正在修改副本，请等待或停止任务。')
+ return await conversation(text,activeDraft)
+ }
  const requestedPath=text.replace(/^(?:请|帮我)?(?:打开|载入|导入|分析|读取|选择)(?:一下)?(?:真实)?项目\s*[:：]?\s*/,'')
   .replace(/^([a-z])\s*盘\s*[:：]?\s*/i,'$1:/').replace(/反斜杠|斜杠/g,'/')
  const path=/^[a-z]:[\\/].+$/i.test(requestedPath)?requestedPath:null
+ const explicitImport=/^(?:请|帮我)?(?:打开|载入|导入|分析|读取|选择)(?:一下)?(?:真实)?项目(?:$|[\s:：])/i.test(text)
+ const localFileRequest=mode==='model'&&(/(?:[a-z]:[\\/]|[a-z]\s*盘|\\\\[^\\\s]+\\|\/[^\s/]+\/)/i.test(text)||/^\/[^\s]+$/.test(text))
+ if(localFileRequest&&!explicitImport){
+ if(task)return line('有任务正在执行，请等待或停止任务。')
+ return await conversation(text)
+ }
  if(path&&!task)return projectImport(path)
  if(!task&&/^(?:请|帮我)?(?:打开|载入|导入|选择)(?:真实)?项目[。！]?$/.test(text))return projectImport()
  if(!task&&/^(?:新建|创建|再开)(?:一个)?(?:聊天|会话|对话)[。！]?$/.test(text))return newChat()
@@ -1407,12 +1739,14 @@ async function submit(text){
  const a=chain(c.names.map((v,i)=>node('user'+i,/确认|审批/.test(v)?'gate':/打印|记录/.test(v)?'print':'note',v,'前序结果',v,'执行结果')))
  return edit(g=>Object.assign(g,a),'建立自定义流程，分析步骤将调用模型，人工确认步骤会暂停')
  }
+ const workspaceQuery=mode==='model'&&/版本|编译|构建|主机测试/.test(text)&&/查|查看|看看|看一下|列出|结果|报告|状态|有没有|有什么|是否|通过|失败|几次|哪|最新|最近|上次|上一次|上一版/.test(text)
+ if(!workspaceQuery){
  if(c.op==='trace'&&project!=='trace'){setTrace('input','教学记录 A · 报文超时',text);line('尚未导入现场数据，以下仅分析教学记录 A。')}
  if(project==='trace'||c.op==='run'||project==='real')return run(c.op==='run'?'':text)
  if(project==='reverse'&&/倒车灯|倒挡|倒档|改成|改为|毫秒|延迟|秒后/.test(text)&&!/[?？]|为什么|怎么|是否|能否|可以吗/.test(text))return run(text)
  if(project==='headlight'&&/运行|调整|改为|改成|大灯/.test(text))return headForm()
- task=new AbortController();taskKind='conversation';controls()
- try{await chat(text,{project:names[project],nodes:current().nodes.map(n=>({title:n.title,status:n.status,output:n.output})),selected:selectedNode()?.evidence?.slice(0,4000),recent})}finally{task=null;taskKind='';controls();persistSession();queueMicrotask(drainVoice)}
+ }
+ await conversation(text)
  }catch(e){fail(e)}
 }
 $('run').onclick=()=>task?stop():run()
@@ -1439,7 +1773,8 @@ const ready=(async()=>{
  }
 })().catch(e=>{switchingSession=false;fail(e)})
 request('/health').then(h=>{
- available=h.reachable;modelLabel=h.model||modelLabel;if(!task){mode=available||h.configured?'model':'offline';modeUI()}
+ available=h.reachable;modelLabel=h.model||modelLabel;modelBackend=h.backend||modelBackend;activeModelSource=h.modelSource||activeModelSource
+ if(!task){mode=available||h.configured?'model':'offline';modeUI()}
  if(!available)line(h.configured?'已加载模型配置，连接状态尚未确认，可在本机尝试运行。':'本机模型未连接，当前采用离线规则。','提示','muted')
 }).catch(fail)
 

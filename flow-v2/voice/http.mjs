@@ -63,6 +63,10 @@ async function route(req,res){
   const path=new URL(req.url,origin).pathname
   if(req.method==='GET'){
     if(path==='/voice/status')return json(res,200,{...availability(),inferenceDevices:await speechDevices()})
+    if(path==='/voice/sample.wav'){
+      const wav=await readFile(new URL('./sample.wav',import.meta.url))
+      res.writeHead(200,{'Content-Type':'audio/wav'});return res.end(wav)
+    }
     if(path==='/voice/test'){
       const page=await readFile(new URL('./test.html',import.meta.url))
       res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})

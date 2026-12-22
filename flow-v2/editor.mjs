@@ -5,10 +5,10 @@ import {randomUUID} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
 import {join,dirname,basename} from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
+import {resolveEditorExecutable} from './editor-config.mjs'
 import protocol from './editor-extension/protocol.cjs'
 
 const extension=fileURLToPath(new URL('./editor-extension',import.meta.url))
-const executable=process.env.DP_VSCODE_EXE||'D:/application/Microsoft VS Code/Code.exe'
 const {scope,sessions,checkDir,validate,validateBreakpoint,send,poll,checkFile}=protocol
 let diagnosticPending=process.env.DP_FOCUS_DIAGNOSTIC==='1'
 const nativeWindow=`
@@ -315,6 +315,8 @@ async function activate(child,diagnosticSession,signal){
   }
 }
 async function launch(session,args,root,signal,beforeSpawn){
+  signal?.throwIfAborted()
+  const executable=await resolveEditorExecutable()
   try{await mkdir(sessions)}catch(e){if(e.code!=='EEXIST')throw e}
   await checkDir(sessions)
   await mkdir(session)
@@ -343,6 +345,10 @@ async function launch(session,args,root,signal,beforeSpawn){
   await new Promise((resolve,reject)=>{
     child.once('error',reject)
     child.once('spawn',resolve)
+  }).catch(error=>{
+    if(error.code==='ENOENT')throw Error('找不到 VS Code 程序。请检查「工程写入方式 → VS Code 路径设置」。')
+    if(error.code==='EACCES'||error.code==='EPERM')throw Error('Windows 拒绝启动 VS Code。请检查程序的执行权限。')
+    throw error
   })
   child.unref()
   return child
@@ -373,6 +379,8 @@ export async function openEditor(dir,signal,returnMarker){
   if((await readdir(dir)).length)throw Error('VS Code 仅在空版本目录启动')
   const returnTarget=captureReturnTarget(returnMarker,signal)
   const child=await launch(session,['--extensionDevelopmentPath='+extension,dir],root,signal,returnTarget)
+  const hasExited=()=>child.exitCode!==null||child.signalCode!==null
+  const exited=hasExited()?Promise.resolve():new Promise(resolve=>child.once('exit',resolve))
   const saved=new Map()
   let seq=0,busy=false,ended=false
   async function wait(timeout,requestSignal=signal){
@@ -381,15 +389,20 @@ export async function openEditor(dir,signal,returnMarker){
       requestSignal?.throwIfAborted()
       const reply=await poll(join(session,seq+'.reply'))
       if(reply){
-        if(reply.error)throw Error(reply.error)
+        if(reply.error){
+          ended=true
+          throw Error(reply.error)
+        }
         return reply
       }
-      if(child.exitCode!==null||child.signalCode!==null)throw Error('VS Code 工作窗口已经退出')
+      if(hasExited())throw Error('VS Code 工作窗口已经退出')
       await sleep(90,undefined,{signal:requestSignal??undefined})
     }
+    ended=true
     throw Error('VS Code 工作窗口响应超时')
   }
   async function request(action,requestSignal=signal){
+    if(hasExited())throw Error('VS Code 工作窗口已经退出')
     if(ended||busy)throw Error('编辑会话已结束或正在写入')
     busy=true
     let id
@@ -409,13 +422,21 @@ export async function openEditor(dir,signal,returnMarker){
     }finally{busy=false}
   }
   async function finish(keepOpen=false){
-    const result=await request({op:'finish',keepOpen},null)
+    const alreadyClosed={closing:false,message:'VS Code 工作窗口已关闭',returnRequested:null}
+    if(hasExited())return alreadyClosed
+    if(ended)return {closing:false,message:'VS Code 写入会话已结束',returnRequested:null}
+    let result
+    try{result=await request({op:'finish',keepOpen},null)}
+    catch(error){
+      if(hasExited())return alreadyClosed
+      throw error
+    }
     ended=true
     const target=await returnTarget
     if(keepOpen||!target)return {...result,returnRequested:null}
     if(result.closing){
       const until=Date.now()+1500
-      while(child.exitCode===null&&child.signalCode===null&&Date.now()<until)await sleep(90)
+      while(!hasExited()&&Date.now()<until)await sleep(90)
     }
     return {...result,returnRequested:await returnToBrowser(target)}
   }
@@ -437,6 +458,7 @@ export async function openEditor(dir,signal,returnMarker){
     activationRequested:presentation.foreground,
     raisedWithoutFocus:presentation.raised,
     activationMethod:presentation.method,
+    exited,
     async draft(name,content){
       validate(name,content)
       await scope(dir,root)

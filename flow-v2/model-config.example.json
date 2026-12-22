@@ -1,2 +1,19 @@
-{"backend":"openai","baseURL":"http://127.0.0.1:1234/v1","model":"gemma-4-12b-it-qat","apiKeyEnv":"DP_AGENT_KEY","codexExecutable":"codex","codexHome":""}
+{
+  "backend": "openai",
+  "modelSource": "local",
+  "profiles": {
+    "local": {
+      "baseURL": "http://127.0.0.1:1234/v1",
+      "model": "gemma-4-12b-it-qat",
+      "apiKeyEnv": "DP_GEMMA_KEY"
+    },
+    "company": {
+      "baseURL": "",
+      "model": "",
+      "apiKeyEnv": "DP_AGENT_KEY"
+    }
+  },
+  "codexExecutable": "codex",
+  "codexHome": ""
+}
 

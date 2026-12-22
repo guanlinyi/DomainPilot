@@ -11,19 +11,20 @@ class DomainPilotPcm extends AudioWorkletProcessor{
   }
   process(inputs,outputs){
     const mono=inputs[0]?.[0]
-    if(mono){
-      for(let i=0;i<mono.length;i++){
-        this.sum+=mono[i]
-        this.count++
-        this.phase+=16000
-        if(this.phase>=sampleRate){
-          this.phase-=sampleRate
-          this.out[this.n++]=Math.round(Math.max(-1,Math.min(1,this.sum/this.count))*32767)
-          this.sum=0;this.count=0
-          if(this.n===this.out.length){
-            this.port.postMessage(this.out.buffer,[this.out.buffer])
-            this.out=new Int16Array(1600);this.n=0
-          }
+    // A live graph can render an empty input quantum while the device is silent.
+    // Keep the sample clock moving so the endpointer receives the pause.
+    const frameCount=mono?.length||outputs[0]?.[0]?.length||0
+    for(let i=0;i<frameCount;i++){
+      this.sum+=mono?.[i]??0
+      this.count++
+      this.phase+=16000
+      if(this.phase>=sampleRate){
+        this.phase-=sampleRate
+        this.out[this.n++]=Math.round(Math.max(-1,Math.min(1,this.sum/this.count))*32767)
+        this.sum=0;this.count=0
+        if(this.n===this.out.length){
+          this.port.postMessage(this.out.buffer,[this.out.buffer])
+          this.out=new Int16Array(1600);this.n=0
         }
       }
     }

@@ -62,27 +62,49 @@ export function splitSpeechText(text){
  */
 export function createVoiceControl({onPartial=()=>{},onTranscript=()=>{},onSpeechStart=()=>{},onStatus=()=>{},onInputLevel=()=>{},onDevice=()=>{},finalDelayMs=()=>220}={}){
   let context,stream,node,source,session
-  let inputTimer,firstFrame=false,quietWarning=false,lastAudible=0
+  let inputTimer,frameWatch,lastFrame=0,firstFrame=false,quietWarning=false,lastAudible=0
   let active=false,starting=false,epoch=0
   let pumping=false,frames=[]
   let precision=false,ring=[],recording=[],recognition
+  let previewRequest,previewFrames=0
+  function cancelPreview(){
+    previewRequest?.abort();previewRequest=null;previewFrames=0
+  }
+  async function previewRecording(run){
+    // Exclude pre-roll when timing the first preview. Later previews need
+    // another two seconds of speech and at most one inference in flight.
+    if(previewRequest||speechSamples<(previewFrames?previewFrames+32000:16000))return
+    const request=new AbortController()
+    previewRequest=request;previewFrames=speechSamples
+    try{
+      const text=await transcribeRecording(request)
+      if(previewRequest===request&&run===epoch&&active&&text)onPartial(text)
+    }catch(error){
+      if(previewRequest===request)status('Qwen 草稿暂不可用，停顿后将再次识别：'+error.message)
+    }finally{if(previewRequest===request)previewRequest=null}
+  }
   function cancelRecognition(){
+    cancelPreview()
     recognition?.abort();recognition=null
   }
   function resetRecording(){
     cancelRecognition();ring=[];recording=[]
   }
-  async function finishRecording(run){
-    const request=new AbortController()
-    recognition=request
-    status('Qwen3-ASR 正在识别')
-    try{
+  async function transcribeRecording(request){
       const response=await fetch('/voice/transcribe?id='+encodeURIComponent(session),{
         method:'POST',headers:{'Content-Type':'application/octet-stream'},
         body:new Blob(recording),signal:request.signal
       })
       if(!response.ok)throw await responseError(response)
-      const {text}=await response.json()
+      return (await response.json()).text?.trim()
+  }
+  async function finishRecording(run){
+    cancelPreview()
+    const request=new AbortController()
+    recognition=request
+    status('Qwen3-ASR 正在识别')
+    try{
+      const text=await transcribeRecording(request)
       if(request!==recognition||run!==epoch||!active)return
       resetRecording();pendingFinals=[];onPartial('')
       if(!text?.trim()){status('未识别到有效语音');return}
@@ -93,7 +115,7 @@ export function createVoiceControl({onPartial=()=>{},onTranscript=()=>{},onSpeec
       resetRecording();pendingFinals=[];status('正在听');status('识别失败，未发送：'+e.message)
     }
   }
-  let lastTurn=0,seenSpeech=false,pendingFinals=[],finalTimer,discardTurn=false
+  let speechSamples=0,lastTurn=0,seenSpeech=false,pendingFinals=[],finalTimer,discardTurn=false
   let queue=[],readyAudio=[],playing=null,generation=0,synthController=null,synthAbort=false,playPump=false,fillPump=false
   const status=value=>onStatus(value)
   const isPlaying=()=>!!playing||!!synthController||queue.length>0||readyAudio.length>0
@@ -127,7 +149,7 @@ export function createVoiceControl({onPartial=()=>{},onTranscript=()=>{},onSpeec
     resetRecording()
     epoch++
     active=false;starting=false;frames=[];pumping=false
-    clearTimeout(finalTimer);clearTimeout(inputTimer);pendingFinals=[]
+    clearInterval(frameWatch);clearTimeout(finalTimer);clearTimeout(inputTimer);pendingFinals=[]
     onInputLevel(0)
     interrupt()
     if(node){node.port.onmessage=null;try{node.disconnect()}catch{};node=null}
@@ -152,6 +174,7 @@ export function createVoiceControl({onPartial=()=>{},onTranscript=()=>{},onSpeec
       if(recording.length>1000)throw Error('单次录音超过 100 秒，请分段说话')
     }
     if(data.speechStart){
+      speechSamples=0
       discardTurn=false
       clearTimeout(finalTimer)
       // Cancel queued synthesis and audio before notifying the Agent.
@@ -166,6 +189,12 @@ export function createVoiceControl({onPartial=()=>{},onTranscript=()=>{},onSpeec
       return
     }
     const partial=String(data.partial??'').trim()
+    if(data.speaking){
+      const previous=speechSamples
+      speechSamples+=frame.byteLength/2
+      if(previous<96000&&speechSamples>=96000&&!partial)
+        status('已连续检测到约 6 秒语音，尚无文字；请检查输入设备或持续背景声')
+    }
     let gotFinal=false
     for(const final of data.finals??[]){
       if(!Number.isInteger(final.turn)||final.turn<=lastTurn)continue
@@ -175,10 +204,12 @@ export function createVoiceControl({onPartial=()=>{},onTranscript=()=>{},onSpeec
       pendingFinals.push(text)
       gotFinal=true
     }
-    onPartial([...pendingFinals,partial].filter(Boolean).join('，'))
+    if(precision){
+      if(data.speaking)void previewRecording(run)
+    }else onPartial([...pendingFinals,partial].filter(Boolean).join('，'))
     if(data.speechEnd&&!data.speaking){
       seenSpeech=false
-      if(!(data.finals??[]).length)status('正在听')
+      if(!precision&&!pendingFinals.length)status('检测到停顿，但未识别到文字，请检查所选麦克风')
     }
     if((pendingFinals.length||(precision&&recording.length))&&!data.speaking&&(gotFinal||data.speechEnd)){
       clearTimeout(finalTimer)
@@ -221,8 +252,10 @@ export function createVoiceControl({onPartial=()=>{},onTranscript=()=>{},onSpeec
     for(const value of samples)sum+=(value/32768)**2
     const rms=Math.sqrt(sum/Math.max(1,samples.length))
     const level=Math.max(0,Math.min(100,Math.round((20*Math.log10(Math.max(rms,1e-6))+60)*100/60)))
-    onInputLevel(level,{rms,samples:samples.length})
+    onInputLevel(level,{rms,samples:samples.length,pcm:frame})
     const now=performance.now()
+    if(firstFrame&&now-lastFrame>3000)status(seenSpeech?'你正在说话':'正在听')
+    lastFrame=now
     if(!firstFrame){firstFrame=true;clearTimeout(inputTimer);lastAudible=now;status('正在听')}
     if(rms>=0.002){
       lastAudible=now
@@ -279,6 +312,9 @@ export function createVoiceControl({onPartial=()=>{},onTranscript=()=>{},onSpeec
       for(const track of mic.getTracks())track.addEventListener?.('ended',()=>{
         if(run===epoch&&active)void stop().then(()=>status('麦克风已断开，请重新开启'))
       },{once:true})
+      frameWatch=setInterval(()=>{
+        if(firstFrame&&performance.now()-lastFrame>3000)status('音频帧已中断，请检查麦克风设备或重新开始识别')
+      },1000)
       status('等待麦克风音频…')
       inputTimer=setTimeout(()=>{if(run===epoch&&active&&!firstFrame)status('没有收到麦克风音频，请检查输入设备')},2500)
       if(warmSpeaker)void post('/voice/warm',readVoicePreferences()).catch(()=>{})
